@@ -226,10 +226,57 @@ export interface AiWorldLandmark {
   offsetNorth: number;
 }
 
+export interface MapRoadSegment {
+  id: string;
+  name: string;
+  highway: string;
+  surface: string;
+  widthMeters: number;
+  points: Array<[number, number]>;
+}
+
+export interface MapBuildingFootprint {
+  id: string;
+  name: string;
+  kind: string;
+  heightMeters: number;
+  polygon: Array<[number, number]>;
+}
+
+export interface MapWaterFeature {
+  id: string;
+  name: string;
+  isArea: boolean;
+  widthMeters: number;
+  points: Array<[number, number]>;
+}
+
+export interface MapParkArea {
+  id: string;
+  name: string;
+  kind: string;
+  polygon: Array<[number, number]>;
+}
+
+export interface MapPoiNode {
+  name: string;
+  category: string;
+  offsetEast: number;
+  offsetNorth: number;
+}
+
+export interface MapsGroundingPlace {
+  title: string;
+  uri: string;
+}
+
 export interface AiWorldBlueprint {
   originLat: number;
   originLng: number;
   locationSummary: string;
+  streetAddress: string;
+  primaryRoadName: string;
+  suggestedHeading: number;
   biome: AiWorldBiome;
   skyTopHex: string;
   skyHorizonHex: string;
@@ -248,5 +295,11 @@ export interface AiWorldBlueprint {
   foliagePalette: string[];
   landmarks: AiWorldLandmark[];
   atmosphericNotes: string;
+  mapsPlaces: MapsGroundingPlace[];
+  mapRoads: MapRoadSegment[];
+  mapBuildings: MapBuildingFootprint[];
+  mapWaters: MapWaterFeature[];
+  mapParks: MapParkArea[];
+  mapPois: MapPoiNode[];
 }
 

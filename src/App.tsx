@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import {
+  ExternalLink,
   Gauge,
+  MapPin,
   Menu,
+  RefreshCw,
   RotateCw,
   Shield,
   Sparkles,
@@ -56,6 +59,7 @@ import {
   shortestAngleDiff,
 } from './utils/geo';
 import { sfx } from './utils/audio';
+import { buildClientMapWorld } from './utils/clientMapWorld';
 
 const INITIAL_DROP: DropCenter = {
   lat: 18.9432,
@@ -66,8 +70,12 @@ const INITIAL_DROP: DropCenter = {
 const ENV_MAPS_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
 const mapsConfigPromise: Promise<string> | null = ENV_MAPS_KEY
   ? null
-  : fetch('/api/maps-config')
-      .then((res) => (res.ok ? res.json() : null))
+  : fetch('/api/maps-config', { signal: AbortSignal.timeout(1600) })
+      .then((res) => {
+        const ctype = res.headers.get('content-type') || '';
+        if (!res.ok || !ctype.includes('application/json')) return null;
+        return res.json();
+      })
       .then((data: { apiKey?: string } | null) => data?.apiKey || '')
       .catch(() => '');
 
@@ -190,6 +198,7 @@ function createOfflineBeacons(centerLat: number, centerLng: number, count = 7): 
 
 export default function App() {
   const [mapsApiKey, setMapsApiKey] = useState<string>(ENV_MAPS_KEY);
+  const [mapsConfigReady, setMapsConfigReady] = useState<boolean>(Boolean(ENV_MAPS_KEY));
   const [quotaExceeded, setQuotaExceeded] = useState(false);
 
   // Lobby & mode state
@@ -237,6 +246,7 @@ export default function App() {
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [aiWorldError, setAiWorldError] = useState<string | null>(null);
   const aiGenSeqRef = useRef(0);
+  const lastAutoAnalyzeAtRef = useRef(0);
 
   // Firebase Auth & Firestore Cloud Save / Leaderboard State
   const [authReady, setAuthReady] = useState(false);
@@ -464,7 +474,9 @@ export default function App() {
       pushToast(`Signed in as ${user.displayName || 'Rider'}`, 'score');
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('popup-closed-by-user')) {
+      if (msg.includes('unauthorized-domain')) {
+        pushToast('Add this domain in Firebase Auth -> Authorized domains', 'alert');
+      } else if (!msg.includes('popup-closed-by-user')) {
         pushToast('Google Sign-In failed — try again', 'alert');
       }
     }
@@ -477,13 +489,26 @@ export default function App() {
 
   // Resolve eager Maps config if VITE_GOOGLE_MAPS_API_KEY wasn't injected at build time
   useEffect(() => {
-    if (mapsApiKey || !mapsConfigPromise) return;
+    if (mapsApiKey) {
+      setMapsConfigReady(true);
+      return;
+    }
+    if (!mapsConfigPromise) {
+      setMapsConfigReady(true);
+      return;
+    }
     let active = true;
-    void mapsConfigPromise.then((key) => {
-      if (active && key) {
-        setMapsApiKey(key);
-      }
-    });
+    void mapsConfigPromise
+      .then((key) => {
+        if (active && key) {
+          setMapsApiKey(key);
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setMapsConfigReady(true);
+        }
+      });
     return () => {
       active = false;
     };
@@ -1673,19 +1698,49 @@ export default function App() {
       setIsGeneratingAi(true);
       setAiWorldError(null);
       try {
-        const res = await fetch('/api/ai-world', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ lat, lng, label }),
-        });
-        const data = (await res.json()) as { blueprint?: AiWorldBlueprint; error?: string };
-        if (seq !== aiGenSeqRef.current) return;
-        if (!res.ok || !data.blueprint) {
-          throw new Error(data.error || 'Failed to generate AI Street View & 3D scene.');
+        let bp: AiWorldBlueprint | null = null;
+        try {
+          const res = await fetch('/api/ai-world', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ lat, lng, label }),
+            signal: AbortSignal.timeout(16000),
+          });
+          const ctype = res.headers.get('content-type') || '';
+          if (res.ok && ctype.includes('application/json')) {
+            const data = (await res.json()) as { blueprint?: AiWorldBlueprint };
+            if (data.blueprint) {
+              bp = data.blueprint;
+            }
+          }
+        } catch {
+          // Static host (e.g. GitHub Pages) or backend offline — use browser-side OpenStreetMap builder below
         }
-        setAiBlueprint(data.blueprint);
+
+        if (!bp) {
+          bp = await buildClientMapWorld(lat, lng, label);
+        }
+        if (seq !== aiGenSeqRef.current) return;
+        setAiBlueprint(bp);
         setAiWorldActive(true);
-        pushToast(`AI 3D World ready: ${data.blueprint.locationSummary}`, 'score');
+        const currentSpeed = Math.hypot(physRef.current.vx, physRef.current.vz);
+        if (
+          currentSpeed < 0.8 &&
+          typeof bp.suggestedHeading === 'number' &&
+          Number.isFinite(bp.suggestedHeading) &&
+          bp.mapRoads.length > 0
+        ) {
+          const roadHeading = normalizeAngle(bp.suggestedHeading);
+          physRef.current.heading = roadHeading;
+          physRef.current.camHeading = roadHeading;
+          livePoseRef.current.heading = roadHeading;
+          livePoseRef.current.camHeading = roadHeading;
+          setCameraHeading(roadHeading);
+        }
+        pushToast(
+          `Maps Street View: ${bp.primaryRoadName || bp.locationSummary}`,
+          'score'
+        );
       } catch (err: unknown) {
         if (seq !== aiGenSeqRef.current) return;
         const msg = err instanceof Error ? err.message : 'Unable to generate AI Street View.';
@@ -1699,6 +1754,42 @@ export default function App() {
     },
     [pushToast]
   );
+
+  // When running statically (e.g. GitHub Pages) without a Google Maps key, auto-build OpenStreetMap 3D Street View
+  const staticInitRef = useRef(false);
+  useEffect(() => {
+    if (!mapsConfigReady || mapsApiKey || staticInitRef.current) return;
+    staticInitRef.current = true;
+    void generateAiWorld(physRef.current.lat, physRef.current.lng, dropCenterRef.current.label);
+  }, [mapsConfigReady, mapsApiKey, generateAiWorld]);
+
+  // Continuously load the next Maps-analyzed street block when driving past 130m in Maps 3D Street View
+  useEffect(() => {
+    if (!aiWorldActive || !aiBlueprint || isGeneratingAi) return;
+    const distFromOrigin = haversineMeters(
+      playerLat,
+      playerLng,
+      aiBlueprint.originLat,
+      aiBlueprint.originLng
+    );
+    if (distFromOrigin <= 130) return;
+    const now = Date.now();
+    if (now - lastAutoAnalyzeAtRef.current < 10000) return;
+    lastAutoAnalyzeAtRef.current = now;
+    void generateAiWorld(
+      playerLat,
+      playerLng,
+      aiBlueprint.primaryRoadName || dropCenter.label
+    );
+  }, [
+    aiWorldActive,
+    aiBlueprint,
+    isGeneratingAi,
+    playerLat,
+    playerLng,
+    dropCenter.label,
+    generateAiWorld,
+  ]);
 
   // Listen for Tier 1/2 Google Maps Platform quota events and seamlessly switch to AI 3D World
   useEffect(() => {
@@ -1739,6 +1830,14 @@ export default function App() {
 
   const handleToggleAiWorld = useCallback(() => {
     if (aiWorldActive) {
+      if (!mapsApiKey) {
+        void generateAiWorld(
+          physRef.current.lat,
+          physRef.current.lng,
+          dropCenterRef.current.label
+        );
+        return;
+      }
       setAiWorldActive(false);
       pushToast('Returned to real Google Maps view', 'info');
       return;
@@ -1761,7 +1860,7 @@ export default function App() {
       physRef.current.lng,
       dropCenterRef.current.label
     );
-  }, [aiBlueprint, aiWorldActive, generateAiWorld, pushToast]);
+  }, [aiBlueprint, aiWorldActive, generateAiWorld, mapsApiKey, pushToast]);
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-slate-950 text-slate-100 select-none">
@@ -1850,12 +1949,60 @@ export default function App() {
             onToggleWorldMode={() =>
               setWorldMode((v) => (v === 'streetview' ? '3d' : 'streetview'))
             }
-            onDropAtLocation={handleDropAtLocation}
+            onDropAtLocation={(lat, lng, label) => {
+              handleDropAtLocation(lat, lng, label);
+              if (!mapsApiKey) {
+                void generateAiWorld(lat, lng, label);
+              }
+            }}
           />
         </APIProvider>
+      ) : mapsConfigReady ? (
+        <>
+          <WorldOverlay3D
+            livePoseRef={livePoseRef}
+            selfColor={selectedSkin.color}
+            selfAccent={selectedSkin.accent}
+            selfSkinTone={selectedSkin.skinTone}
+            selfHairColor={selectedSkin.hairColor}
+            selfHairStyle={selectedSkin.hairStyle}
+            selfPantsColor={selectedSkin.pantsColor}
+            activeVehicleColor={activeVehicleColor}
+            worldMode={worldMode}
+            peers={peers}
+            beacons={beacons}
+            vehicles={vehicles}
+            stuntRamps={stuntRamps}
+            aiWorldBlueprint={aiBlueprint}
+            renderAiWorld={true}
+          />
+
+          <FreeFireMinimap
+            playerLat={playerLat}
+            playerLng={playerLng}
+            playerHeading={livePoseRef.current.heading}
+            cameraHeading={cameraHeading}
+            dropCenter={dropCenter}
+            peers={peers}
+            beacons={beacons}
+            vehicles={vehicles}
+            worldMode={worldMode}
+            gameMode={gameMode}
+            hasGoogleMaps={false}
+            isExpanded={isMapExpanded}
+            onToggleExpand={() => setIsMapExpanded((v) => !v)}
+            onToggleWorldMode={() =>
+              setWorldMode((v) => (v === 'streetview' ? '3d' : 'streetview'))
+            }
+            onDropAtLocation={(lat, lng, label) => {
+              handleDropAtLocation(lat, lng, label);
+              void generateAiWorld(lat, lng, label);
+            }}
+          />
+        </>
       ) : (
         <div className="absolute inset-0 flex items-center justify-center bg-slate-950 text-slate-300 text-sm">
-          Loading Google Maps Platform...
+          Loading world map...
         </div>
       )}
 
@@ -1968,7 +2115,7 @@ export default function App() {
         {isGeneratingAi && (
           <div className="px-3.5 py-1.5 rounded-xl text-xs font-semibold border border-indigo-400/50 bg-indigo-950/95 text-indigo-100 shadow-lg flex items-center gap-2">
             <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
-            <span>Building AI 3D Street & terrain for this spot...</span>
+            <span>Analyzing Maps roads & buildings for Street View...</span>
           </div>
         )}
         {aiWorldError && (
@@ -2004,6 +2151,83 @@ export default function App() {
           </div>
         ))}
       </div>
+
+      {/* MAPS-ANALYZED STREET VIEW INFO & GOOGLE MAPS PLACE LINKS */}
+      {aiWorldActive && aiBlueprint && !showLobby && !isMapExpanded && (
+        <div className="fixed top-16 right-3 z-20 w-[250px] sm:w-[295px] rounded-xl bg-slate-950/90 border border-white/15 p-2.5 text-xs text-slate-200 shadow-xl pointer-events-auto">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                <MapPin className="w-3 h-3 shrink-0" />
+                <span className="truncate">
+                  {aiBlueprint.primaryRoadName || aiBlueprint.locationSummary}
+                </span>
+              </div>
+              {aiBlueprint.streetAddress && (
+                <p className="mt-0.5 text-[11px] text-slate-400 line-clamp-2 leading-snug">
+                  {aiBlueprint.streetAddress}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-300 font-mono-tabular border-t border-white/10 pt-1.5">
+            <span>
+              {aiBlueprint.mapRoads.length} roads · {aiBlueprint.mapBuildings.length} buildings
+            </span>
+            <span className="capitalize text-slate-400">{aiBlueprint.biome}</span>
+          </div>
+
+          {aiBlueprint.mapsPlaces && aiBlueprint.mapsPlaces.length > 0 && (
+            <div className="mt-1.5 border-t border-white/10 pt-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                Google Maps Places
+              </div>
+              <div className="flex flex-wrap gap-x-3 gap-y-1">
+                {aiBlueprint.mapsPlaces.slice(0, 4).map((place) => (
+                  <a
+                    key={place.uri}
+                    href={place.uri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] text-sky-300 hover:text-sky-200 underline underline-offset-2"
+                  >
+                    <span className="truncate max-w-[115px]">{place.title}</span>
+                    <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                  </a>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="mt-2 flex items-center gap-1.5 border-t border-white/10 pt-2">
+            <button
+              type="button"
+              disabled={isGeneratingAi}
+              onClick={() =>
+                void generateAiWorld(
+                  physRef.current.lat,
+                  physRef.current.lng,
+                  aiBlueprint.primaryRoadName || dropCenterRef.current.label
+                )
+              }
+              className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-[11px] font-semibold text-white flex items-center justify-center gap-1"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Re-analyze</span>
+            </button>
+            {mapsApiKey && (
+              <button
+                type="button"
+                onClick={() => setAiWorldActive(false)}
+                className="flex-1 px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-[11px] font-semibold text-white text-center"
+              >
+                Real Street View
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* LANDSCAPE GAMEPLAY CONTROLS (JOYSTICK + PHONE / WHEELIE / RIDE / JUMP / NITRO) */}
       {!showLobby && !isMapExpanded && !showPhone && (

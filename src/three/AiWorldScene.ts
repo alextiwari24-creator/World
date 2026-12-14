@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import type { AiLandmarkKind, AiRoadStyle, AiWorldBiome, AiWorldBlueprint } from '../types/game';
+import type {
+  AiLandmarkKind,
+  AiRoadStyle,
+  AiWorldBiome,
+  AiWorldBlueprint,
+  MapRoadSegment,
+} from '../types/game';
 import { latLngToLocalMeters } from '../utils/geo';
 
 interface ScrollingProp {
@@ -13,11 +19,9 @@ export interface AiWorldParts {
   skyDome: THREE.Mesh;
   groundMesh: THREE.Mesh;
   groundTex: THREE.CanvasTexture;
-  roadNS: THREE.Mesh;
-  roadEW: THREE.Mesh;
-  roadTex: THREE.CanvasTexture;
+  mapWorldGroup: THREE.Group;
   scrollingProps: ScrollingProp[];
-  landmarkGroup: THREE.Group;
+  roadTex: THREE.CanvasTexture | null;
   blueprint: AiWorldBlueprint;
 }
 
@@ -38,32 +42,34 @@ function seededRand(seed: number): () => number {
 
 function createSkyTexture(topHex: string, horizonHex: string, sunHex: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 256;
+  canvas.width = 1024;
+  canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
 
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
+  const grad = ctx.createLinearGradient(0, 0, 0, 512);
   grad.addColorStop(0, topHex);
-  grad.addColorStop(0.55, horizonHex);
+  grad.addColorStop(0.5, horizonHex);
+  grad.addColorStop(0.72, '#e2e8f0');
   grad.addColorStop(1, horizonHex);
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 512, 256);
+  ctx.fillRect(0, 0, 1024, 512);
 
-  // Soft sunlit glow near horizon
-  const sunGrad = ctx.createRadialGradient(360, 118, 6, 360, 118, 120);
-  sunGrad.addColorStop(0, sunHex);
-  sunGrad.addColorStop(0.25, `${sunHex}66`);
+  // Realistic solar bloom near upper-mid horizon
+  const sunGrad = ctx.createRadialGradient(720, 210, 8, 720, 210, 220);
+  sunGrad.addColorStop(0, '#ffffff');
+  sunGrad.addColorStop(0.12, sunHex);
+  sunGrad.addColorStop(0.4, `${sunHex}44`);
   sunGrad.addColorStop(1, 'rgba(255,255,255,0)');
   ctx.fillStyle = sunGrad;
-  ctx.fillRect(0, 0, 512, 256);
+  ctx.fillRect(0, 0, 1024, 512);
 
-  // Wispy procedural cloud bands
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
-  for (let i = 0; i < 18; i++) {
-    const cx = (i * 53 + 20) % 512;
-    const cy = 54 + ((i * 19) % 62);
-    const rx = 28 + (i % 4) * 14;
-    const ry = 7 + (i % 3) * 4;
+  // Layered realistic altocumulus haze bands
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+  for (let i = 0; i < 24; i++) {
+    const cx = (i * 97 + 40) % 1024;
+    const cy = 96 + ((i * 29) % 115);
+    const rx = 50 + (i % 5) * 26;
+    const ry = 8 + (i % 3) * 6;
     ctx.beginPath();
     ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -84,11 +90,11 @@ function createGroundTexture(primaryHex: string, secondaryHex: string, maxAnisot
 
   const rand = seededRand(42);
   ctx.fillStyle = secondaryHex;
-  for (let i = 0; i < 420; i++) {
+  for (let i = 0; i < 650; i++) {
     const x = rand() * 256;
     const y = rand() * 256;
-    const r = 2 + rand() * 10;
-    ctx.globalAlpha = 0.14 + rand() * 0.22;
+    const r = 1 + rand() * 5;
+    ctx.globalAlpha = 0.08 + rand() * 0.16;
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
@@ -99,7 +105,7 @@ function createGroundTexture(primaryHex: string, secondaryHex: string, maxAnisot
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(34, 34);
+  tex.repeat.set(36, 36);
   tex.anisotropy = maxAnisotropy;
   return tex;
 }
@@ -121,12 +127,12 @@ function createRoadTexture(style: AiRoadStyle, maxAnisotropy: number): THREE.Can
       }
     }
   } else if (style === 'dirt' || style === 'sand') {
-    ctx.fillStyle = style === 'sand' ? '#d4b483' : '#7c5d41';
+    ctx.fillStyle = style === 'sand' ? '#d4b483' : '#785a3c';
     ctx.fillRect(0, 0, 256, 256);
     const rand = seededRand(99);
-    for (let i = 0; i < 360; i++) {
-      ctx.fillStyle = rand() > 0.5 ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.08)';
-      ctx.fillRect(rand() * 256, rand() * 256, 4 + rand() * 8, 2 + rand() * 5);
+    for (let i = 0; i < 420; i++) {
+      ctx.fillStyle = rand() > 0.5 ? 'rgba(0,0,0,0.09)' : 'rgba(255,255,255,0.08)';
+      ctx.fillRect(rand() * 256, rand() * 256, 3 + rand() * 8, 2 + rand() * 5);
     }
   } else if (style === 'boardwalk') {
     ctx.fillStyle = '#85583a';
@@ -142,21 +148,26 @@ function createRoadTexture(style: AiRoadStyle, maxAnisotropy: number): THREE.Can
     ctx.fillRect(46, 0, 24, 256);
     ctx.fillRect(186, 0, 24, 256);
   } else {
-    // Realistic asphalt with lane edges + dashed centerline
-    ctx.fillStyle = '#1e242e';
+    // Realistic weathered street asphalt with edge lines and dashed centerline
+    ctx.fillStyle = '#202630';
     ctx.fillRect(0, 0, 256, 256);
     const rand = seededRand(77);
-    for (let i = 0; i < 500; i++) {
-      const v = 24 + Math.floor(rand() * 28);
+    for (let i = 0; i < 900; i++) {
+      const v = 26 + Math.floor(rand() * 26);
       ctx.fillStyle = `rgb(${v},${v + 2},${v + 6})`;
       ctx.fillRect(rand() * 256, rand() * 256, 2, 2);
     }
+    // Subtle tire wear tracks
+    ctx.fillStyle = 'rgba(0,0,0,0.14)';
+    ctx.fillRect(58, 0, 24, 256);
+    ctx.fillRect(174, 0, 24, 256);
+
     ctx.fillStyle = '#e2e8f0';
     ctx.fillRect(10, 0, 5, 256);
     ctx.fillRect(241, 0, 5, 256);
     ctx.fillStyle = '#fbbf24';
-    for (let y = 12; y < 256; y += 64) {
-      ctx.fillRect(124, y, 8, 34);
+    for (let y = 14; y < 256; y += 64) {
+      ctx.fillRect(125, y, 6, 32);
     }
   }
 
@@ -164,101 +175,178 @@ function createRoadTexture(style: AiRoadStyle, maxAnisotropy: number): THREE.Can
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1, 24);
   tex.anisotropy = maxAnisotropy;
   return tex;
 }
 
-function createFacadeTexture(baseHex: string, roofHex: string, seed: number): THREE.CanvasTexture {
+function createArchitecturalWallTexture(
+  baseHex: string,
+  trimHex: string,
+  isCommercial: boolean,
+  seed: number
+): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 256;
+  canvas.width = 256;
+  canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = baseHex;
-  ctx.fillRect(0, 0, 128, 256);
+  ctx.fillRect(0, 0, 256, 512);
 
   const rand = seededRand(seed);
-  // Subtle horizontal floor ledges
-  ctx.fillStyle = roofHex;
-  for (let y = 0; y < 256; y += 32) {
-    ctx.fillRect(0, y, 128, 3);
+  // Subtle stucco/concrete plaster grain
+  for (let i = 0; i < 700; i++) {
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.05)';
+    ctx.fillRect(rand() * 256, rand() * 512, 4 + rand() * 10, 3 + rand() * 8);
   }
 
-  // Realistic window grid
-  for (let y = 8; y < 248; y += 32) {
-    for (let x = 10; x < 118; x += 22) {
-      const lit = rand() > 0.72;
-      ctx.fillStyle = lit ? '#fde68a' : '#1e293b';
-      ctx.fillRect(x, y, 14, 18);
-      ctx.fillStyle = 'rgba(255,255,255,0.18)';
-      ctx.fillRect(x + 1, y + 1, 5, 16);
+  // Ground floor commercial storefront band
+  const groundH = 92;
+  ctx.fillStyle = isCommercial ? '#1e293b' : trimHex;
+  ctx.fillRect(0, 512 - groundH, 256, groundH);
+  if (isCommercial) {
+    for (let x = 14; x < 242; x += 58) {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(x, 512 - groundH + 14, 46, 68);
+      ctx.fillStyle = 'rgba(186, 230, 253, 0.25)';
+      ctx.fillRect(x + 4, 512 - groundH + 18, 18, 60);
+    }
+  } else {
+    for (let x = 18; x < 238; x += 56) {
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(x, 512 - groundH + 22, 34, 48);
     }
   }
+
+  // Horizontal concrete slab ledges + realistic glass window bays
+  for (let y = 16; y < 512 - groundH - 12; y += 64) {
+    ctx.fillStyle = trimHex;
+    ctx.fillRect(0, y + 54, 256, 5);
+    for (let x = 14; x < 242; x += 48) {
+      const lit = rand() > 0.74;
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(x - 2, y - 2, 34, 42);
+      ctx.fillStyle = lit ? '#fef08a' : '#334155';
+      ctx.fillRect(x, y, 30, 38);
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fillRect(x + 2, y + 2, 10, 34);
+      ctx.fillStyle = trimHex;
+      ctx.fillRect(x - 3, y + 38, 36, 4);
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(0.08, 0.08);
+  return tex;
+}
+
+function createSignCanvasTexture(label: string, bgHex: string, textHex: string): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = bgHex;
+  ctx.fillRect(0, 0, 512, 128);
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(6, 6, 500, 116);
+
+  ctx.fillStyle = textHex;
+  ctx.font = 'bold 38px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const trimmed = label.length > 26 ? `${label.slice(0, 24)}..` : label;
+  ctx.fillText(trimmed, 256, 66);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-function buildCompositeBuilding(
-  width: number,
-  depth: number,
-  height: number,
-  wallHex: string,
-  roofHex: string,
-  seed: number
-): THREE.Group {
+function buildStreetSign(label: string, bgHex = '#065f46'): THREE.Group {
   const group = new THREE.Group();
-  const facadeTex = createFacadeTexture(wallHex, roofHex, seed);
+  const poleMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.4, metalness: 0.7 });
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 3.2, 8), poleMat);
+  pole.position.y = 1.6;
+  pole.castShadow = true;
 
-  const plinthMat = new THREE.MeshStandardMaterial({
-    color: roofHex,
-    roughness: 0.78,
-    metalness: 0.12,
-  });
-  const wallMat = new THREE.MeshStandardMaterial({
-    map: facadeTex,
-    roughness: 0.62,
-    metalness: 0.18,
-  });
-  const glassTrimMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    roughness: 0.25,
-    metalness: 0.7,
-  });
-
-  // 1. Ground plinth
-  const plinthH = Math.min(3.2, height * 0.22);
-  const plinth = new THREE.Mesh(new THREE.BoxGeometry(width + 0.4, plinthH, depth + 0.4), plinthMat);
-  plinth.position.y = plinthH / 2;
-  plinth.castShadow = true;
-  plinth.receiveShadow = true;
-  group.add(plinth);
-
-  // 2. Main architectural shaft
-  const bodyH = Math.max(2, height - plinthH);
-  const body = new THREE.Mesh(new THREE.BoxGeometry(width, bodyH, depth), wallMat);
-  body.position.y = plinthH + bodyH / 2;
-  body.castShadow = true;
-  body.receiveShadow = true;
-  group.add(body);
-
-  // 3. Cornice + rooftop crown
-  const cornice = new THREE.Mesh(
-    new THREE.BoxGeometry(width + 0.55, 0.45, depth + 0.55),
-    plinthMat
+  const signTex = createSignCanvasTexture(label, bgHex, '#f8fafc');
+  const board = new THREE.Mesh(
+    new THREE.BoxGeometry(2.6, 0.65, 0.08),
+    new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.45 })
   );
-  cornice.position.y = height + 0.2;
-  group.add(cornice);
-
-  const penthouse = new THREE.Mesh(
-    new THREE.BoxGeometry(width * 0.52, Math.min(2.6, height * 0.16), depth * 0.52),
-    glassTrimMat
-  );
-  penthouse.position.y = height + Math.min(2.6, height * 0.16) / 2 + 0.35;
-  group.add(penthouse);
-
+  board.position.y = 3.05;
+  board.castShadow = true;
+  group.add(pole, board);
   return group;
+}
+
+function buildRibbonMesh(
+  points: Array<[number, number]>,
+  width: number,
+  yHeight: number,
+  material: THREE.Material,
+  uvRepeatMeters = 10
+): THREE.Mesh | null {
+  if (points.length < 2) return null;
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const halfW = width * 0.5;
+  let distAccum = 0;
+
+  for (let i = 0; i < points.length; i++) {
+    const [e, n] = points[i];
+    const x = e;
+    const z = -n;
+
+    let tx = 0;
+    let tz = 0;
+    if (i < points.length - 1) {
+      const [ne, nn] = points[i + 1];
+      tx += ne - e;
+      tz += -nn - z;
+    }
+    if (i > 0) {
+      const [pe, pn] = points[i - 1];
+      tx += e - pe;
+      tz += z - -pn;
+      distAccum += Math.hypot(e - pe, n - pn);
+    }
+
+    const len = Math.hypot(tx, tz) || 1;
+    tx /= len;
+    tz /= len;
+    // Perpendicular vector in XZ plane
+    const px = -tz;
+    const pz = tx;
+
+    positions.push(x - px * halfW, yHeight, z - pz * halfW);
+    positions.push(x + px * halfW, yHeight, z + pz * halfW);
+    normals.push(0, 1, 0, 0, 1, 0);
+    uvs.push(0, distAccum / uvRepeatMeters, 1, distAccum / uvRepeatMeters);
+
+    if (i < points.length - 1) {
+      const base = i * 2;
+      indices.push(base, base + 1, base + 2);
+      indices.push(base + 1, base + 3, base + 2);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.receiveShadow = true;
+  return mesh;
 }
 
 function buildCompositeTree(
@@ -281,7 +369,6 @@ function buildCompositeTree(
   });
 
   if (biome === 'desert') {
-    // Desert saguaro cactus / scrub
     const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 3.1 * scale, 10), leafMat);
     stem.position.y = 1.55 * scale;
     stem.castShadow = true;
@@ -293,7 +380,6 @@ function buildCompositeTree(
   }
 
   if (biome === 'mountain' || biome === 'arctic') {
-    // Tiered alpine pine tree (trunk + 3 cones)
     const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.22, 1.6 * scale, 8), trunkMat);
     trunk.position.y = 0.8 * scale;
     trunk.castShadow = true;
@@ -311,7 +397,6 @@ function buildCompositeTree(
     return group;
   }
 
-  // Broadleaf / Palm city street tree (trunk + 3 layered foliage clusters)
   const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.24, 2.3 * scale, 8), trunkMat);
   trunk.position.y = 1.15 * scale;
   trunk.castShadow = true;
@@ -437,7 +522,6 @@ function buildCompositeLandmark(
     return group;
   }
 
-  // Default: 'tower' or 'billboard'
   const base = new THREE.Mesh(new THREE.CylinderGeometry(2.1, 2.7, h * 0.28, 8), accentMat);
   base.position.y = (h * 0.28) / 2;
   base.castShadow = true;
@@ -457,6 +541,126 @@ function buildCompositeLandmark(
   return group;
 }
 
+function buildExtrudedBuildingFromFootprint(
+  polygon: Array<[number, number]>,
+  heightMeters: number,
+  wallMat: THREE.Material,
+  roofMat: THREE.Material
+): THREE.Mesh | null {
+  if (polygon.length < 3) return null;
+  const shape = new THREE.Shape();
+  shape.moveTo(polygon[0][0], polygon[0][1]);
+  for (let i = 1; i < polygon.length; i++) {
+    shape.lineTo(polygon[i][0], polygon[i][1]);
+  }
+  shape.closePath();
+
+  try {
+    const geo = new THREE.ExtrudeGeometry(shape, {
+      depth: heightMeters,
+      bevelEnabled: false,
+      curveSegments: 1,
+    });
+    // Map (east, north, height) -> (east, height, -north)
+    const mesh = new THREE.Mesh(geo, [roofMat, wallMat]);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    return mesh;
+  } catch {
+    return null;
+  }
+}
+
+function buildFlatPolygonMesh(
+  polygon: Array<[number, number]>,
+  yHeight: number,
+  material: THREE.Material
+): THREE.Mesh | null {
+  if (polygon.length < 3) return null;
+  const shape = new THREE.Shape();
+  shape.moveTo(polygon[0][0], polygon[0][1]);
+  for (let i = 1; i < polygon.length; i++) {
+    shape.lineTo(polygon[i][0], polygon[i][1]);
+  }
+  shape.closePath();
+
+  try {
+    const geo = new THREE.ShapeGeometry(shape);
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.y = yHeight;
+    mesh.receiveShadow = true;
+    return mesh;
+  } catch {
+    return null;
+  }
+}
+
+function decorateMappedRoadsWithLampsAndSigns(
+  mapRoads: MapRoadSegment[],
+  targetGroup: THREE.Group,
+  biome: AiWorldBiome,
+  foliagePalette: string[]
+) {
+  const placedSigns = new Set<string>();
+  let lampCount = 0;
+  let treeCount = 0;
+
+  for (const road of mapRoads) {
+    if (road.points.length < 2) continue;
+    const isMajor =
+      road.highway === 'primary' ||
+      road.highway === 'secondary' ||
+      road.highway === 'tertiary' ||
+      road.highway === 'residential';
+
+    // Place a street sign near the midpoint of named roads
+    if (road.name && !placedSigns.has(road.name) && placedSigns.size < 6) {
+      placedSigns.add(road.name);
+      const mid = road.points[Math.floor(road.points.length / 2)];
+      const sign = buildStreetSign(road.name, '#065f46');
+      sign.position.set(mid[0] + road.widthMeters * 0.52, 0, -mid[1]);
+      targetGroup.add(sign);
+    }
+
+    if (!isMajor) continue;
+
+    // Place lamps and avenue trees along the real street edges
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const [ax, an] = road.points[i];
+      const [bx, bn] = road.points[i + 1];
+      const dx = bx - ax;
+      const dz = -bn - -an;
+      const len = Math.hypot(dx, dz);
+      if (len < 12) continue;
+
+      const px = -dz / len;
+      const pz = dx / len;
+      const sideOffset = road.widthMeters * 0.5 + 1.2;
+      const mx = (ax + bx) * 0.5;
+      const mz = (-an + -bn) * 0.5;
+
+      if (lampCount < 24) {
+        const lamp = buildStreetLamp();
+        const side = lampCount % 2 === 0 ? 1 : -1;
+        lamp.position.set(mx + px * sideOffset * side, 0, mz + pz * sideOffset * side);
+        lamp.rotation.y = Math.atan2(dx, dz) + (side > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
+        targetGroup.add(lamp);
+        lampCount++;
+      }
+
+      if (treeCount < 22 && i % 2 === 0) {
+        const tree = buildCompositeTree(biome, foliagePalette, 0.9, treeCount);
+        const side = treeCount % 2 === 0 ? -1 : 1;
+        tree.position.set(mx + px * (sideOffset + 1.8) * side, 0, mz + pz * (sideOffset + 1.8) * side);
+        targetGroup.add(tree);
+        treeCount++;
+      }
+    }
+  }
+}
+
 export function buildAiWorldScene(
   blueprint: AiWorldBlueprint,
   maxAnisotropy: number
@@ -466,22 +670,22 @@ export function buildAiWorldScene(
     Math.round(Math.abs(blueprint.originLat * 1000 + blueprint.originLng * 1000))
   );
 
-  // 1. Procedural Sky Dome with sun & clouds
+  // 1. Atmospheric Sky Dome
   const skyTex = createSkyTexture(blueprint.skyTopHex, blueprint.skyHorizonHex, blueprint.sunColorHex);
   const skyDome = new THREE.Mesh(
-    new THREE.SphereGeometry(280, 32, 20),
+    new THREE.SphereGeometry(290, 32, 20),
     new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide, fog: false })
   );
   root.add(skyDome);
 
-  // 2. Ground Plane (scrolling UV texture)
+  // 2. Ground Terrain Plane (scrolling UV texture)
   const groundTex = createGroundTexture(
     blueprint.groundPrimaryHex,
     blueprint.groundSecondaryHex,
     maxAnisotropy
   );
   const groundMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(420, 420),
+    new THREE.PlaneGeometry(480, 480),
     new THREE.MeshStandardMaterial({
       map: groundTex,
       roughness: 0.94,
@@ -489,27 +693,18 @@ export function buildAiWorldScene(
     })
   );
   groundMesh.rotation.x = -Math.PI / 2;
-  groundMesh.position.y = -0.02;
+  groundMesh.position.y = -0.04;
   groundMesh.receiveShadow = true;
   root.add(groundMesh);
 
-  // 3. Optional Coastal / Lake Water Strip along eastern horizon
-  if (blueprint.waterPresence) {
-    const waterMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0284c7,
-      roughness: 0.14,
-      metalness: 0.15,
-      clearcoat: 0.9,
-      transparent: true,
-      opacity: 0.88,
-    });
-    const waterPlane = new THREE.Mesh(new THREE.PlaneGeometry(180, 420), waterMat);
-    waterPlane.rotation.x = -Math.PI / 2;
-    waterPlane.position.set(145, -0.005, 0);
-    root.add(waterPlane);
-  }
+  // 3. Real Geographic World Group anchored at (originLat, originLng)
+  const mapWorldGroup = new THREE.Group();
+  root.add(mapWorldGroup);
 
-  // 4. Endless Cross-Street Road & Sidewalk Grid
+  const hasMapRoads = blueprint.mapRoads && blueprint.mapRoads.length > 0;
+  const hasMapBuildings = blueprint.mapBuildings && blueprint.mapBuildings.length > 0;
+  const hasRealMapGeometry = hasMapRoads || hasMapBuildings;
+
   const roadTex = createRoadTexture(blueprint.roadStyle, maxAnisotropy);
   const roadMat = new THREE.MeshStandardMaterial({
     map: roadTex,
@@ -519,103 +714,178 @@ export function buildAiWorldScene(
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
+  const sidewalkMat = new THREE.MeshStandardMaterial({
+    color: 0x94a3b8,
+    roughness: 0.88,
+    metalness: 0.03,
+  });
 
-  const rWidth = blueprint.roadStyle === 'none' ? 4.5 : blueprint.roadWidth;
-  const roadNS = new THREE.Mesh(new THREE.PlaneGeometry(rWidth, 420), roadMat);
-  roadNS.rotation.x = -Math.PI / 2;
-  roadNS.position.y = 0.006;
-  roadNS.receiveShadow = true;
-  if (blueprint.roadStyle === 'none') roadNS.visible = false;
-
-  const roadEW = new THREE.Mesh(new THREE.PlaneGeometry(rWidth, 420), roadMat);
-  roadEW.rotation.x = -Math.PI / 2;
-  roadEW.rotation.z = Math.PI / 2;
-  roadEW.position.y = 0.009;
-  roadEW.receiveShadow = true;
-  if (blueprint.roadStyle === 'none') roadEW.visible = false;
-
-  root.add(roadNS, roadEW);
-
-  // 5. Scrolling Neighborhood Blocks (Buildings, Trees, Streetlamps) wrapping around player
-  const scrollingProps: ScrollingProp[] = [];
-  const blockCount = Math.round(6 + blueprint.buildingDensity * 22);
-  const safeLaneHalf = rWidth * 0.5 + 7.5;
-
-  for (let i = 0; i < blockCount; i++) {
-    const bx = (rand() - 0.5) * WRAP_SPAN;
-    const bz = (rand() - 0.5) * WRAP_SPAN;
-    // Keep clear of main NS/EW roads so vehicles & player always drive freely
-    if (Math.abs(bx) < safeLaneHalf || Math.abs(bz) < safeLaneHalf) continue;
-
-    const w = 8 + rand() * 10;
-    const d = 8 + rand() * 10;
-    const h =
-      blueprint.biome === 'urban'
-        ? 14 + rand() * 34
-        : blueprint.biome === 'suburban' || blueprint.biome === 'historic'
-          ? 6 + rand() * 11
-          : 4 + rand() * 6;
-    const wallHex = blueprint.buildingPalette[i % blueprint.buildingPalette.length] || '#64748b';
-    const roofHex = blueprint.roofPalette[i % blueprint.roofPalette.length] || '#334155';
-
-    const bldg = buildCompositeBuilding(w, d, h, wallHex, roofHex, i + 11);
-    bldg.position.set(bx, 0, bz);
-    root.add(bldg);
-    scrollingProps.push({ obj: bldg, baseX: bx, baseZ: bz });
+  // 3a. Real Parks, Woods, Beaches from Maps
+  const parkMat = new THREE.MeshStandardMaterial({
+    color: blueprint.foliagePalette[0] || '#15803d',
+    roughness: 0.92,
+    metalness: 0.02,
+  });
+  const beachMat = new THREE.MeshStandardMaterial({
+    color: '#e5c997',
+    roughness: 0.95,
+    metalness: 0.01,
+  });
+  for (const park of blueprint.mapParks || []) {
+    const mat = park.kind === 'beach' ? beachMat : parkMat;
+    const mesh = buildFlatPolygonMesh(park.polygon, 0.01, mat);
+    if (mesh) mapWorldGroup.add(mesh);
   }
 
-  // Trees & foliage
-  const treeCount = Math.round(8 + blueprint.treeDensity * 36);
-  for (let i = 0; i < treeCount; i++) {
-    const tx = (rand() - 0.5) * WRAP_SPAN;
-    const tz = (rand() - 0.5) * WRAP_SPAN;
-    if (Math.abs(tx) < rWidth * 0.5 + 2.2 || Math.abs(tz) < rWidth * 0.5 + 2.2) continue;
-
-    const tree = buildCompositeTree(
-      blueprint.biome,
-      blueprint.foliagePalette,
-      0.85 + rand() * 0.45,
-      i
-    );
-    tree.position.set(tx, 0, tz);
-    root.add(tree);
-    scrollingProps.push({ obj: tree, baseX: tx, baseZ: tz });
-  }
-
-  // Streetlamps along NS road curb
-  if (blueprint.roadStyle === 'asphalt' || blueprint.roadStyle === 'cobble' || blueprint.roadStyle === 'boardwalk') {
-    for (let z = -WRAP_SPAN / 2 + 12; z < WRAP_SPAN / 2; z += 24) {
-      for (const side of [-1, 1] as const) {
-        if (Math.abs(z) < rWidth * 0.5 + 3) continue;
-        const lamp = buildStreetLamp();
-        const lx = side * (rWidth * 0.5 + 1.15);
-        lamp.rotation.y = side === -1 ? 0 : Math.PI;
-        lamp.position.set(lx, 0, z);
-        root.add(lamp);
-        scrollingProps.push({ obj: lamp, baseX: lx, baseZ: z });
+  // 3b. Real Rivers, Lakes, Coastlines from Maps
+  const waterMat = new THREE.MeshPhysicalMaterial({
+    color: 0x0284c7,
+    roughness: 0.14,
+    metalness: 0.15,
+    clearcoat: 0.9,
+    transparent: true,
+    opacity: 0.88,
+  });
+  if ((blueprint.mapWaters || []).length > 0) {
+    for (const water of blueprint.mapWaters) {
+      if (water.isArea) {
+        const mesh = buildFlatPolygonMesh(water.points, 0.025, waterMat);
+        if (mesh) mapWorldGroup.add(mesh);
+      } else {
+        const ribbon = buildRibbonMesh(water.points, water.widthMeters, 0.025, waterMat, 12);
+        if (ribbon) mapWorldGroup.add(ribbon);
       }
     }
+  } else if (blueprint.waterPresence && !hasRealMapGeometry) {
+    const waterPlane = new THREE.Mesh(new THREE.PlaneGeometry(180, 420), waterMat);
+    waterPlane.rotation.x = -Math.PI / 2;
+    waterPlane.position.set(145, -0.005, 0);
+    mapWorldGroup.add(waterPlane);
   }
 
-  // 6. Real-Coordinate Landmarks suggested by Gemini for this specific location
-  const landmarkGroup = new THREE.Group();
+  // 3c. Real Map Roads (exact polylines, widths, sidewalks & street names)
+  if (hasMapRoads) {
+    for (const road of blueprint.mapRoads) {
+      const surfaceMat =
+        road.surface.includes('dirt') || road.surface.includes('gravel') || road.highway === 'track'
+          ? new THREE.MeshStandardMaterial({ color: 0x7c5d41, roughness: 0.94 })
+          : roadMat;
+
+      const isPavedStreet =
+        road.highway !== 'footway' &&
+        road.highway !== 'path' &&
+        road.highway !== 'track' &&
+        blueprint.roadStyle === 'asphalt';
+
+      if (isPavedStreet && road.widthMeters >= 5) {
+        const curbRibbon = buildRibbonMesh(road.points, road.widthMeters + 2.4, 0.032, sidewalkMat, 8);
+        if (curbRibbon) mapWorldGroup.add(curbRibbon);
+      }
+
+      const roadRibbon = buildRibbonMesh(road.points, road.widthMeters, 0.055, surfaceMat, 9);
+      if (roadRibbon) mapWorldGroup.add(roadRibbon);
+    }
+
+    decorateMappedRoadsWithLampsAndSigns(
+      blueprint.mapRoads,
+      mapWorldGroup,
+      blueprint.biome,
+      blueprint.foliagePalette
+    );
+  } else if (blueprint.roadStyle !== 'none') {
+    // Unmapped wilderness: orient a single natural road/trail along suggestedHeading
+    const fallbackRoadPts: Array<[number, number]> = [
+      [Math.sin((blueprint.suggestedHeading * Math.PI) / 180) * -210, Math.cos((blueprint.suggestedHeading * Math.PI) / 180) * -210],
+      [Math.sin((blueprint.suggestedHeading * Math.PI) / 180) * 210, Math.cos((blueprint.suggestedHeading * Math.PI) / 180) * 210],
+    ];
+    const trail = buildRibbonMesh(fallbackRoadPts, blueprint.roadWidth, 0.04, roadMat, 10);
+    if (trail) mapWorldGroup.add(trail);
+  }
+
+  // 3d. Real Extruded Building Footprints from Maps
+  const wallMaterials: THREE.MeshStandardMaterial[] = [];
+  const roofMaterials: THREE.MeshStandardMaterial[] = [];
+  for (let i = 0; i < 4; i++) {
+    const wallHex = blueprint.buildingPalette[i % blueprint.buildingPalette.length] || '#64748b';
+    const roofHex = blueprint.roofPalette[i % blueprint.roofPalette.length] || '#334155';
+    const wallTex = createArchitecturalWallTexture(wallHex, roofHex, i % 2 === 0, i + 21);
+    wallMaterials.push(
+      new THREE.MeshStandardMaterial({
+        map: wallTex,
+        roughness: 0.65,
+        metalness: 0.14,
+      })
+    );
+    roofMaterials.push(
+      new THREE.MeshStandardMaterial({
+        color: roofHex,
+        roughness: 0.82,
+        metalness: 0.08,
+      })
+    );
+  }
+
+  if (hasMapBuildings) {
+    blueprint.mapBuildings.forEach((bldg, idx) => {
+      const mIdx = idx % wallMaterials.length;
+      const mesh = buildExtrudedBuildingFromFootprint(
+        bldg.polygon,
+        bldg.heightMeters,
+        wallMaterials[mIdx],
+        roofMaterials[mIdx]
+      );
+      if (mesh) {
+        mapWorldGroup.add(mesh);
+      }
+      if (bldg.name && bldg.polygon.length > 0) {
+        const sign = buildStreetSign(bldg.name, '#1e3a8a');
+        sign.position.set(bldg.polygon[0][0], 0.5, -bldg.polygon[0][1]);
+        mapWorldGroup.add(sign);
+      }
+    });
+  }
+
+  // 3e. Real Map POIs & Google Maps Grounding Landmarks
+  for (const poi of (blueprint.mapPois || []).slice(0, 10)) {
+    const sign = buildStreetSign(poi.name, '#0f172a');
+    sign.position.set(poi.offsetEast, 0, -poi.offsetNorth);
+    mapWorldGroup.add(sign);
+  }
+
   for (const lm of blueprint.landmarks) {
     const mesh = buildCompositeLandmark(lm.kind, lm.colorHex, lm.heightMeters);
     mesh.position.set(lm.offsetEast, 0, -lm.offsetNorth);
-    landmarkGroup.add(mesh);
+    mapWorldGroup.add(mesh);
   }
-  root.add(landmarkGroup);
+
+  // 4. Only populate procedural trees/wilderness scatter if no mapped urban buildings exist
+  const scrollingProps: ScrollingProp[] = [];
+  if (!hasRealMapGeometry) {
+    const treeCount = Math.round(10 + blueprint.treeDensity * 34);
+    for (let i = 0; i < treeCount; i++) {
+      const tx = (rand() - 0.5) * WRAP_SPAN;
+      const tz = (rand() - 0.5) * WRAP_SPAN;
+      if (Math.hypot(tx, tz) < 12) continue;
+      const tree = buildCompositeTree(
+        blueprint.biome,
+        blueprint.foliagePalette,
+        0.85 + rand() * 0.45,
+        i
+      );
+      tree.position.set(tx, 0, tz);
+      root.add(tree);
+      scrollingProps.push({ obj: tree, baseX: tx, baseZ: tz });
+    }
+  }
 
   return {
     root,
     skyDome,
     groundMesh,
     groundTex,
-    roadNS,
-    roadEW,
-    roadTex,
+    mapWorldGroup,
     scrollingProps,
-    landmarkGroup,
+    roadTex,
     blueprint,
   };
 }
@@ -632,16 +902,10 @@ export function updateAiWorldTransform(
     parts.blueprint.originLng
   );
 
-  // Landmarks live at their true geographic positions relative to originLat/originLng
-  parts.landmarkGroup.position.set(originOffsetX, 0, originOffsetZ);
-
-  // Ground & road UVs scroll seamlessly beneath player boots/tires
+  // Move the entire real-map road, building, park, water, and landmark scene relative to player
+  parts.mapWorldGroup.position.set(originOffsetX, 0, originOffsetZ);
   parts.groundTex.offset.set(-originOffsetX / 12.35, originOffsetZ / 12.35);
-  parts.roadTex.offset.set(0, originOffsetZ / 17.5);
-  parts.roadNS.position.x = wrapOffset(originOffsetX, WRAP_SPAN);
-  parts.roadEW.position.z = wrapOffset(originOffsetZ, WRAP_SPAN);
 
-  // Wrap city blocks, trees, and lamps cleanly around player so avenues never run out
   for (const p of parts.scrollingProps) {
     p.obj.position.x = wrapOffset(p.baseX + originOffsetX, WRAP_SPAN);
     p.obj.position.z = wrapOffset(p.baseZ + originOffsetZ, WRAP_SPAN);

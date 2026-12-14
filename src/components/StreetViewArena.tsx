@@ -72,10 +72,9 @@ export const StreetViewArena: React.FC<StreetViewArenaProps> = ({
 
     const initialPose = livePoseRef.current;
     const panorama = new StreetViewPanorama(containerRef.current, {
-      position: { lat: dropLat, lng: dropLng },
       pov: { heading: initialPose.camHeading, pitch: initialPose.camPitch },
       zoom: initialPose.camZoom,
-      visible: true,
+      visible: false,
       addressControl: false,
       linksControl: false,
       panControl: false,
@@ -246,7 +245,8 @@ export const StreetViewArena: React.FC<StreetViewArenaProps> = ({
 
     const statusListener = panorama.addListener('status_changed', () => {
       const st = String(panorama.getStatus());
-      if (st === 'ZERO_RESULTS' || st === 'UNKNOWN_ERROR') {
+      if (isLookingUpRef.current) return;
+      if (st === 'UNKNOWN_ERROR' || (st === 'ZERO_RESULTS' && currentPanoIdRef.current !== '')) {
         callbacksRef.current.onUnavailable?.();
       }
     });
@@ -431,6 +431,14 @@ export const StreetViewArena: React.FC<StreetViewArenaProps> = ({
               preference: streetViewLib.StreetViewPreference.NEAREST,
               source: streetViewLib.StreetViewSource.OUTDOOR,
             })
+              .catch(() =>
+                sv.getPanorama({
+                  location: { lat: pose.lat, lng: pose.lng },
+                  radius: 95,
+                  preference: streetViewLib.StreetViewPreference.NEAREST,
+                  source: streetViewLib.StreetViewSource.DEFAULT,
+                })
+              )
               .then(({ data }: google.maps.StreetViewResponse) => {
                 const saved = storeCachedPano(data);
                 warmTileImages(data, true);
@@ -440,6 +448,7 @@ export const StreetViewArena: React.FC<StreetViewArenaProps> = ({
                   lastPanoSwitchAtRef.current = performance.now();
                   smoothStrideZoom *= 0.25;
                   panorama.setPano(saved.pano);
+                  panorama.setVisible(true);
                 }
               })
               .catch((err: unknown) => {
@@ -448,7 +457,7 @@ export const StreetViewArena: React.FC<StreetViewArenaProps> = ({
                   triggerGmpQuotaBanner();
                   return;
                 }
-                if (distMoved > 36 && (msg.includes('ZERO_RESULTS') || msg.includes('NOT_FOUND'))) {
+                if (distMoved > 42 && (msg.includes('ZERO_RESULTS') || msg.includes('NOT_FOUND'))) {
                   callbacksRef.current.onUnavailable?.();
                 }
               })
@@ -486,15 +495,28 @@ export const StreetViewArena: React.FC<StreetViewArenaProps> = ({
     const { StreetViewPreference, StreetViewSource } = streetViewLib;
 
     let cancelled = false;
+    currentPanoIdRef.current = '';
     isLookingUpRef.current = true;
     lastLookupAtRef.current = performance.now();
 
     sv.getPanorama({
       location: { lat: dropLat, lng: dropLng },
-      radius: 250,
+      radius: 180,
       preference: StreetViewPreference.NEAREST,
       source: StreetViewSource.OUTDOOR,
     })
+      .catch((firstErr: unknown) => {
+        const msg = String(firstErr);
+        if (msg.includes('OVER_QUERY_LIMIT') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+          throw firstErr;
+        }
+        return sv.getPanorama({
+          location: { lat: dropLat, lng: dropLng },
+          radius: 320,
+          preference: StreetViewPreference.NEAREST,
+          source: StreetViewSource.DEFAULT,
+        });
+      })
       .then(({ data }: google.maps.StreetViewResponse) => {
         if (cancelled) return;
         const loc = data.location;
@@ -505,8 +527,7 @@ export const StreetViewArena: React.FC<StreetViewArenaProps> = ({
           currentPanoIdRef.current = loc.pano;
           helpersRef.current?.storeCachedPano(data);
           helpersRef.current?.warmTileImages(data, true);
-          pano.setPano(loc.pano);
-          pano.setVisible(true);
+          panoramaSetSafe(pano, loc.pano);
           helpersRef.current?.prefetchAdjacentLinks();
           callbacksRef.current.onStreetSnap?.(
             snappedLat,
@@ -529,6 +550,11 @@ export const StreetViewArena: React.FC<StreetViewArenaProps> = ({
       .finally(() => {
         isLookingUpRef.current = false;
       });
+
+    function panoramaSetSafe(targetPano: google.maps.StreetViewPanorama, panoId: string) {
+      targetPano.setPano(panoId);
+      targetPano.setVisible(true);
+    }
 
     return () => {
       cancelled = true;

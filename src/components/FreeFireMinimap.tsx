@@ -25,6 +25,7 @@ import type {
 } from '../types/game';
 import { INDIAN_CITY_PRESETS } from '../types/game';
 import { haversineMeters, latLngToLocalMeters } from '../utils/geo';
+import { searchNominatimPlaces, type NominatimSearchResult } from '../utils/clientMapWorld';
 import { triggerGmpQuotaBanner } from '../main';
 
 interface FreeFireMinimapProps {
@@ -38,6 +39,7 @@ interface FreeFireMinimapProps {
   vehicles: VehicleItem[];
   worldMode: WorldViewMode;
   gameMode: GameMode;
+  hasGoogleMaps?: boolean;
   isExpanded: boolean;
   onToggleExpand: () => void;
   onToggleWorldMode: () => void;
@@ -366,6 +368,190 @@ const ExpandedTacticalMap: React.FC<ExpandedTacticalMapProps> = ({
   );
 };
 
+const OsmExpandedTacticalMap: React.FC<ExpandedTacticalMapProps> = ({
+  playerLat,
+  playerLng,
+  peers,
+  beacons,
+  vehicles,
+  gameMode,
+  onClose,
+  onDropAtLocation,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [results, setResults] = useState<NominatimSearchResult[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [pendingDrop, setPendingDrop] = useState<{ lat: number; lng: number; label: string } | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setResults([]);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      setIsSearching(true);
+      const found = await searchNominatimPlaces(trimmed);
+      setResults(found);
+      setIsSearching(false);
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  const handleUseMyLocation = useCallback(() => {
+    if (!navigator.geolocation) {
+      setGpsStatus('Geolocation unavailable in this browser.');
+      return;
+    }
+    setGpsStatus('Locating...');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setPendingDrop({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          label: 'My Current Location',
+        });
+        setGpsStatus(null);
+      },
+      () => {
+        setGpsStatus('Location access denied.');
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  }, []);
+
+  const handleConfirmDrop = useCallback(() => {
+    if (!pendingDrop) return;
+    onDropAtLocation(pendingDrop.lat, pendingDrop.lng, pendingDrop.label);
+    onClose();
+  }, [pendingDrop, onDropAtLocation, onClose]);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/85 flex items-center justify-center p-3 sm:p-5 pointer-events-auto">
+      <div className="relative w-full max-w-4xl rounded-2xl bg-slate-900 border border-white/15 shadow-2xl overflow-hidden flex flex-col">
+        <div className="flex items-center gap-2.5 px-4 py-3 bg-slate-950 border-b border-white/10">
+          <div className="flex items-center gap-2 shrink-0">
+            <Compass className="w-5 h-5 text-amber-400" />
+            <span className="font-display font-bold text-sm sm:text-base tracking-wide text-white whitespace-nowrap">
+              Tactical Drop Search (OpenStreetMap)
+            </span>
+          </div>
+
+          <div className="relative flex-1 max-w-xl">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search any city, landmark, or street..."
+              className="w-full h-10 pl-9 pr-4 rounded-xl bg-slate-900 border border-white/15 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-amber-400"
+            />
+            {(results.length > 0 || isSearching) && (
+              <div className="absolute left-0 right-0 top-11 z-30 rounded-xl bg-slate-950 border border-white/15 shadow-2xl overflow-hidden max-h-60 overflow-y-auto">
+                {isSearching && results.length === 0 && (
+                  <div className="px-4 py-2.5 text-xs text-slate-400">Searching OpenStreetMap...</div>
+                )}
+                {results.map((r, idx) => (
+                  <button
+                    key={`${r.lat}_${r.lng}_${idx}`}
+                    type="button"
+                    onClick={() => {
+                      setPendingDrop(r);
+                      setSearchQuery('');
+                      setResults([]);
+                    }}
+                    className="w-full text-left px-4 py-2.5 hover:bg-slate-800/90 border-b border-white/5 last:border-none flex items-center gap-2.5 text-xs sm:text-sm text-slate-100"
+                  >
+                    <MapPin className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="truncate">{r.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleUseMyLocation}
+            className="min-h-[40px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-sky-300 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Crosshair className="w-4 h-4" />
+            <span className="hidden sm:inline">My GPS</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close tactical map"
+            className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-4 bg-slate-900 space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {INDIAN_CITY_PRESETS.map((city) => {
+              const active =
+                pendingDrop &&
+                Math.abs(pendingDrop.lat - city.lat) < 0.0001 &&
+                Math.abs(pendingDrop.lng - city.lng) < 0.0001;
+              return (
+                <button
+                  key={city.label}
+                  type="button"
+                  onClick={() => setPendingDrop({ lat: city.lat, lng: city.lng, label: city.label })}
+                  className={`px-3 py-2.5 rounded-xl border text-left transition-colors ${
+                    active
+                      ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                      : 'bg-slate-950/80 hover:bg-slate-800 border-white/10 text-slate-200'
+                  }`}
+                >
+                  <div className="text-xs font-semibold truncate">{city.label}</div>
+                  <div className="text-[10px] text-slate-400 font-mono-tabular mt-0.5">
+                    {city.lat.toFixed(3)}, {city.lng.toFixed(3)}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {gpsStatus && <div className="text-xs text-amber-300">{gpsStatus}</div>}
+
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-slate-950/90 border border-white/15">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+              <span className="font-mono-tabular">
+                Current: {playerLat.toFixed(5)}, {playerLng.toFixed(5)}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {vehicles.length} vehicles · {beacons.length} beacons · {peers.length}{' '}
+                {gameMode === 'online' ? 'players' : 'bots'}
+              </span>
+            </div>
+
+            {pendingDrop ? (
+              <button
+                type="button"
+                onClick={handleConfirmDrop}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-xs sm:text-sm flex items-center gap-1.5 whitespace-nowrap ml-auto"
+              >
+                <Navigation className="w-4 h-4" />
+                <span>Drop at {pendingDrop.label.split(',')[0]}</span>
+              </button>
+            ) : (
+              <span className="text-xs text-slate-400 ml-auto">
+                Search any city/street above or choose a quick drop
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const FreeFireMinimap: React.FC<FreeFireMinimapProps> = ({
   playerLat,
   playerLng,
@@ -376,6 +562,7 @@ export const FreeFireMinimap: React.FC<FreeFireMinimapProps> = ({
   vehicles,
   worldMode,
   gameMode,
+  hasGoogleMaps = true,
   isExpanded,
   onToggleExpand,
   onToggleWorldMode,
@@ -520,39 +707,53 @@ export const FreeFireMinimap: React.FC<FreeFireMinimapProps> = ({
               <span>Search Map</span>
             </button>
 
-            <button
-              type="button"
-              onClick={onToggleWorldMode}
-              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-900 border border-white/15 text-xs font-semibold text-white flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-            >
-              {worldMode === 'streetview' ? (
-                <>
-                  <Globe className="w-3.5 h-3.5 text-sky-400" />
-                  <span>3D City</span>
-                </>
-              ) : (
-                <>
-                  <Eye className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Street 3D</span>
-                </>
-              )}
-            </button>
+            {hasGoogleMaps && (
+              <button
+                type="button"
+                onClick={onToggleWorldMode}
+                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-900 border border-white/15 text-xs font-semibold text-white flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                {worldMode === 'streetview' ? (
+                  <>
+                    <Globe className="w-3.5 h-3.5 text-sky-400" />
+                    <span>3D City</span>
+                  </>
+                ) : (
+                  <>
+                    <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Street 3D</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
       </div>
 
-      {isExpanded && (
-        <ExpandedTacticalMap
-          playerLat={playerLat}
-          playerLng={playerLng}
-          peers={peers}
-          beacons={beacons}
-          vehicles={vehicles}
-          gameMode={gameMode}
-          onClose={onToggleExpand}
-          onDropAtLocation={onDropAtLocation}
-        />
-      )}
+      {isExpanded &&
+        (hasGoogleMaps ? (
+          <ExpandedTacticalMap
+            playerLat={playerLat}
+            playerLng={playerLng}
+            peers={peers}
+            beacons={beacons}
+            vehicles={vehicles}
+            gameMode={gameMode}
+            onClose={onToggleExpand}
+            onDropAtLocation={onDropAtLocation}
+          />
+        ) : (
+          <OsmExpandedTacticalMap
+            playerLat={playerLat}
+            playerLng={playerLng}
+            peers={peers}
+            beacons={beacons}
+            vehicles={vehicles}
+            gameMode={gameMode}
+            onClose={onToggleExpand}
+            onDropAtLocation={onDropAtLocation}
+          />
+        ))}
     </>
   );
 };

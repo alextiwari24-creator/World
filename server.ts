@@ -6,6 +6,11 @@ import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  fetchGoogleMapsGrounding,
+  fetchMapVectors,
+  fetchReverseGeocode,
+} from './server/mapsAnalyzer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -242,19 +247,45 @@ async function startServer() {
     }
 
     const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'AI Street View & 3D generator is currently unavailable on this server.',
-      });
-      return;
-    }
+    const mapsApiKey =
+      process.env.VITE_GOOGLE_MAPS_API_KEY ||
+      process.env.GOOGLE_MAPS_API_KEY ||
+      '';
+
+    // Run Google Geocoding/Nominatim, OpenStreetMap vector extraction, and Google Maps Grounding in parallel
+    const [geoInfo, mapVectors, mapsGrounding] = await Promise.all([
+      fetchReverseGeocode(lat, lng, mapsApiKey),
+      fetchMapVectors(lat, lng),
+      ai
+        ? fetchGoogleMapsGrounding(ai, lat, lng, label, label, mapsApiKey)
+        : Promise.resolve({ summaryText: '', places: [] }),
+    ]);
+
+    const realRoadNames = Array.from(
+      new Set(mapVectors.roads.map((r) => r.name).filter(Boolean))
+    ).slice(0, 6);
+    const realPoiNames = Array.from(
+      new Set([
+        ...mapsGrounding.places.map((p) => p.title),
+        ...mapVectors.pois.map((p) => p.name),
+      ].filter(Boolean))
+    ).slice(0, 8);
 
     const prompt = [
-      `Design a realistic 3D street-level and aerial world blueprint for Earth coordinates (${lat.toFixed(5)}, ${lng.toFixed(5)}) labeled "${label}".`,
-      `Infer the authentic real-world geography, climate, architecture, road/trail surface, vegetation, sky palette, and nearby landmarks for these exact coordinates.`,
-      `Keep landmarks within -75m to +75m of center (skipping the inner 8m circle so the player spawns cleanly on the road/path).`,
+      `Design an authentic street-level 3D world blueprint for Earth coordinates (${lat.toFixed(5)}, ${lng.toFixed(5)}) labeled "${label}".`,
+      geoInfo.formattedAddress ? `Verified map address: "${geoInfo.formattedAddress}".` : '',
+      realRoadNames.length > 0 ? `Real streets at this spot: ${realRoadNames.join(', ')}.` : '',
+      realPoiNames.length > 0 ? `Real nearby places on the map: ${realPoiNames.join(', ')}.` : '',
+      mapVectors.buildings.length > 0
+        ? `Mapped buildings nearby: ${mapVectors.buildings.length}, mapped water bodies: ${mapVectors.waters.length}, parks/woods: ${mapVectors.parks.length}.`
+        : '',
+      mapsGrounding.summaryText ? `Google Maps analysis: ${mapsGrounding.summaryText.slice(0, 520)}` : '',
+      `Match the exact real-world geography, local architectural colors, road/trail surface, vegetation, and realistic sky palette.`,
+      `Keep extra landmarks within -75m to +75m of center (skipping the inner 10m circle so the player spawns cleanly on the street).`,
       `All color fields must be 6-digit hex strings like #3b82f6.`,
-    ].join(' ');
+    ]
+      .filter(Boolean)
+      .join(' ');
 
     try {
       const generationConfig = {
@@ -351,64 +382,105 @@ async function startServer() {
         },
       };
 
-      const usePrimaryFirst = Date.now() >= primaryModelCooldownUntil;
-      const candidateModels = usePrimaryFirst
-        ? (['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const)
-        : (['gemini-3.5-flash-lite'] as const);
-      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
-      let lastErr: unknown = null;
+      let parsed: Record<string, unknown> | null = null;
+      if (ai) {
+        const usePrimaryFirst = Date.now() >= primaryModelCooldownUntil;
+        const candidateModels = usePrimaryFirst
+          ? (['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const)
+          : (['gemini-3.5-flash-lite'] as const);
+        let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
 
-      for (const model of candidateModels) {
-        try {
-          const callPromise = ai.models.generateContent({
-            model,
-            contents: prompt,
-            config: generationConfig,
-          });
-          if (model === 'gemini-4-hydrogen') {
-            response = await Promise.race([
-              callPromise,
-              new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error('503 UNAVAILABLE timeout')), 7000)
-              ),
-            ]);
-          } else {
-            response = await callPromise;
+        for (const model of candidateModels) {
+          try {
+            const callPromise = ai.models.generateContent({
+              model,
+              contents: prompt,
+              config: generationConfig,
+            });
+            if (model === 'gemini-4-hydrogen') {
+              response = await Promise.race([
+                callPromise,
+                new Promise<never>((_, reject) =>
+                  setTimeout(() => reject(new Error('503 UNAVAILABLE timeout')), 6500)
+                ),
+              ]);
+            } else {
+              response = await callPromise;
+            }
+            break;
+          } catch (err: unknown) {
+            const errStr = err instanceof Error ? err.message : String(err);
+            const isTransient =
+              errStr.includes('429') ||
+              errStr.includes('503') ||
+              errStr.includes('404') ||
+              errStr.includes('UNAVAILABLE') ||
+              errStr.includes('RESOURCE_EXHAUSTED') ||
+              errStr.includes('NOT_FOUND') ||
+              errStr.includes('high demand') ||
+              errStr.includes('timeout');
+            if (model === 'gemini-4-hydrogen' && isTransient) {
+              primaryModelCooldownUntil = Date.now() + 3 * 60 * 1000;
+              continue;
+            }
+            if (isTransient) {
+              continue;
+            }
           }
-          break;
-        } catch (err: unknown) {
-          lastErr = err;
-          const errStr = err instanceof Error ? err.message : String(err);
-          const isTransient =
-            errStr.includes('503') ||
-            errStr.includes('429') ||
-            errStr.includes('404') ||
-            errStr.includes('UNAVAILABLE') ||
-            errStr.includes('RESOURCE_EXHAUSTED') ||
-            errStr.includes('NOT_FOUND') ||
-            errStr.includes('high demand') ||
-            errStr.includes('timeout');
-          if (model === 'gemini-4-hydrogen' && isTransient) {
-            primaryModelCooldownUntil = Date.now() + 3 * 60 * 1000;
-            continue;
-          }
-          if (!isTransient) {
-            throw err;
+        }
+
+        const rawText = (response?.text ?? '').trim();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText) as Record<string, unknown>;
+          } catch {
+            parsed = null;
           }
         }
       }
 
-      if (!response) {
-        throw lastErr ?? new Error('AI scene generation unavailable.');
+      if (!parsed) {
+        if (
+          mapVectors.roads.length === 0 &&
+          mapVectors.buildings.length === 0 &&
+          mapVectors.waters.length === 0 &&
+          !geoInfo.formattedAddress
+        ) {
+          res.status(503).json({ error: 'Map and AI scene generators are temporarily busy. Please try again.' });
+          return;
+        }
+        const hasBeach = mapVectors.parks.some((pk) => pk.kind === 'beach');
+        const hasForest = mapVectors.parks.some((pk) => pk.kind === 'wood');
+        parsed = {
+          locationSummary: geoInfo.roadName || geoInfo.areaName || label,
+          biome: hasBeach
+            ? 'coastal'
+            : mapVectors.buildings.length >= 6
+              ? 'urban'
+              : hasForest
+                ? 'forest'
+                : mapVectors.roads.length > 0
+                  ? 'suburban'
+                  : 'rural',
+          skyTopHex: '#1d4ed8',
+          skyHorizonHex: '#93c5fd',
+          fogHex: '#cbd5e1',
+          sunColorHex: '#fff7ed',
+          ambientColorHex: '#cbd5e1',
+          groundPrimaryHex: hasBeach ? '#d6b888' : mapVectors.buildings.length >= 6 ? '#475569' : '#3f6212',
+          groundSecondaryHex: hasBeach ? '#c2a370' : '#334155',
+          roadStyle: mapVectors.roads.length > 0 ? 'asphalt' : 'none',
+          roadWidth: mapVectors.roads[0]?.widthMeters ?? 8,
+          buildingDensity: Math.min(1, mapVectors.buildings.length / 25),
+          treeDensity: hasForest ? 0.8 : 0.4,
+          waterPresence: mapVectors.waters.length > 0,
+          buildingPalette: ['#cbd5e1', '#94a3b8', '#64748b'],
+          roofPalette: ['#334155', '#1e293b'],
+          foliagePalette: ['#15803d', '#166534'],
+          landmarks: [],
+          atmosphericNotes: mapsGrounding.summaryText || 'Real map road and building layout.',
+        };
       }
-
-      const rawText = (response.text ?? '').trim();
-      if (!rawText) {
-        res.status(502).json({ error: 'AI scene generator returned an empty blueprint.' });
-        return;
-      }
-
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
       const buildingPaletteRaw = Array.isArray(parsed.buildingPalette) ? parsed.buildingPalette : [];
       const roofPaletteRaw = Array.isArray(parsed.roofPalette) ? parsed.roofPalette : [];
       const foliagePaletteRaw = Array.isArray(parsed.foliagePalette) ? parsed.foliagePalette : [];
@@ -441,10 +513,32 @@ async function startServer() {
         return Number.isFinite(n) ? n : fallback;
       };
 
+      const osmSurface = mapVectors.inferredSurface.toLowerCase();
+      const mapDrivenRoadStyle =
+        osmSurface.includes('cobble') || osmSurface.includes('sett') || osmSurface.includes('paving_stone')
+          ? 'cobble'
+          : osmSurface.includes('sand')
+            ? 'sand'
+            : osmSurface.includes('dirt') || osmSurface.includes('gravel') || osmSurface.includes('earth') || osmSurface.includes('unpaved')
+              ? 'dirt'
+              : osmSurface.includes('wood')
+                ? 'boardwalk'
+                : osmSurface.includes('asphalt') || osmSurface.includes('paved') || osmSurface.includes('concrete')
+                  ? 'asphalt'
+                  : null;
+
+      const resolvedLocationSummary =
+        geoInfo.areaName && geoInfo.roadName
+          ? `${geoInfo.roadName}, ${geoInfo.areaName}`
+          : sanitizeText(parsed.locationSummary, 140, geoInfo.formattedAddress || label);
+
       const blueprint = {
         originLat: lat,
         originLng: lng,
-        locationSummary: sanitizeText(parsed.locationSummary, 140, label),
+        locationSummary: resolvedLocationSummary.slice(0, 140),
+        streetAddress: (geoInfo.formattedAddress || resolvedLocationSummary || label).slice(0, 160),
+        primaryRoadName: (mapVectors.primaryRoadName || geoInfo.roadName || '').slice(0, 64),
+        suggestedHeading: mapVectors.suggestedHeading,
         biome: typeof parsed.biome === 'string' && VALID_BIOMES.has(parsed.biome) ? parsed.biome : 'suburban',
         skyTopHex: sanitizeHex(parsed.skyTopHex, '#1e3a8a'),
         skyHorizonHex: sanitizeHex(parsed.skyHorizonHex, '#93c5fd'),
@@ -454,13 +548,14 @@ async function startServer() {
         groundPrimaryHex: sanitizeHex(parsed.groundPrimaryHex, '#475569'),
         groundSecondaryHex: sanitizeHex(parsed.groundSecondaryHex, '#334155'),
         roadStyle:
-          typeof parsed.roadStyle === 'string' && VALID_ROADS.has(parsed.roadStyle)
+          mapDrivenRoadStyle ??
+          (typeof parsed.roadStyle === 'string' && VALID_ROADS.has(parsed.roadStyle)
             ? parsed.roadStyle
-            : 'asphalt',
+            : 'asphalt'),
         roadWidth: clamp(finiteNum(parsed.roadWidth, 8), 4.5, 14),
         buildingDensity: clamp(finiteNum(parsed.buildingDensity, 0.45), 0, 1),
         treeDensity: clamp(finiteNum(parsed.treeDensity, 0.4), 0, 1),
-        waterPresence: Boolean(parsed.waterPresence),
+        waterPresence: mapVectors.waters.length > 0 || Boolean(parsed.waterPresence),
         buildingPalette: [
           sanitizeHex(buildingPaletteRaw[0], '#64748b'),
           sanitizeHex(buildingPaletteRaw[1], '#94a3b8'),
@@ -489,7 +584,17 @@ async function startServer() {
             offsetNorth: n,
           };
         }),
-        atmosphericNotes: sanitizeText(parsed.atmosphericNotes, 140, 'Clear outdoor atmosphere'),
+        atmosphericNotes: sanitizeText(
+          parsed.atmosphericNotes || mapsGrounding.summaryText.slice(0, 140),
+          140,
+          'Maps-grounded outdoor street view'
+        ),
+        mapsPlaces: mapsGrounding.places,
+        mapRoads: mapVectors.roads,
+        mapBuildings: mapVectors.buildings,
+        mapWaters: mapVectors.waters,
+        mapParks: mapVectors.parks,
+        mapPois: mapVectors.pois,
       };
 
       if (aiWorldCache.size >= MAX_AI_WORLD_CACHE) {
