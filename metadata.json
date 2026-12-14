@@ -1,0 +1,6 @@
+{
+  "name": "TerraDrop",
+  "description": "3D Street View and Photorealistic 3D real-world map landscape exploration and arena game with virtual joystick controls, Free Fire-style top-left tactical minimap with location search, offline bot play, and live online multiplayer.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

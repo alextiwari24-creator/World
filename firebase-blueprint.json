@@ -1,0 +1,151 @@
+{
+  "entities": {
+    "RiderProfile": {
+      "title": "RiderProfile",
+      "description": "Cloud-saved rider profile, active operator skin, drop zone, and best match progress for a signed-in player.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the player who owns this profile.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public in-game rider callsign.",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "skinId": {
+          "type": "string",
+          "description": "Selected rider outfit identifier.",
+          "enum": ["rohan", "aarav", "priya", "vikram"]
+        },
+        "bestScore": {
+          "type": "integer",
+          "description": "Highest career match score."
+        },
+        "totalTags": {
+          "type": "integer",
+          "description": "Cumulative tags scored across sessions."
+        },
+        "lastDropLabel": {
+          "type": "string",
+          "description": "Name of the last world drop zone.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "lastDropLat": {
+          "type": "number",
+          "description": "Latitude of the last drop zone."
+        },
+        "lastDropLng": {
+          "type": "number",
+          "description": "Longitude of the last drop zone."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "skinId",
+        "bestScore",
+        "totalTags",
+        "lastDropLabel",
+        "lastDropLat",
+        "lastDropLng",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public leaderboard summary record owned and updated by an individual signed-in player.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the player.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public rider name shown on the leaderboard.",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "skinId": {
+          "type": "string",
+          "description": "Rider style identifier.",
+          "enum": ["rohan", "aarav", "priya", "vikram"]
+        },
+        "bestScore": {
+          "type": "integer",
+          "description": "Highest verified rider score."
+        },
+        "totalTags": {
+          "type": "integer",
+          "description": "Cumulative tags recorded."
+        },
+        "cityLabel": {
+          "type": "string",
+          "description": "Current city or drop zone label.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether the entry is listed in public rankings."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "skinId",
+        "bestScore",
+        "totalTags",
+        "cityLabel",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/players/{userId}": {
+      "schema": {
+        "$ref": "#/entities/RiderProfile"
+      },
+      "description": "Private cloud save profile per authenticated player UID."
+    },
+    "/leaderboard/{userId}": {
+      "schema": {
+        "$ref": "#/entities/LeaderboardEntry"
+      },
+      "description": "Global rider rankings readable by signed-in players and writable only by the owning UID."
+    }
+  }
+}
